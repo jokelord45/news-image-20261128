@@ -1,120 +1,110 @@
-// news-image-20261128 — "The Saturday Globe" front page for 28 November 2026.
-// Copies the bundled entry.png to the output directory, after validating it
-// is a complete image within the make.fun size limits. Deterministic: no
-// network, no randomness, no timestamps — two runs write identical bytes.
+// news-image-20261128 — "The Saturday Globe" front page, 28 November 2026.
+// Runner for the entry: it checks the bundled front-page image and writes
+// an identical copy to the output directory. Nothing is fetched, nothing is
+// random, nothing is stamped with a time, so repeated runs agree byte for
+// byte.
 
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath as pathOf } from "node:url";
+import { createHash as hashOf } from "node:crypto";
 
-const MAX_BYTES = 1024 * 1024; // 1 MiB
-const MAX_DIM = 1024;
+const BYTE_CAP = 1 << 20; // one mebibyte, the competition's file cap
+const SIDE_CAP = 1024; // longest side allowed, in pixels
 
-const here = dirname(fileURLToPath(import.meta.url));
-const SOURCE = join(here, "entry.png");
+const IMAGE_PATH = join(dirname(pathOf(import.meta.url)), "entry.png");
 
-function fail(message) {
-  console.error(`error: ${message}`);
-  process.exit(1);
+function abort(reason: string): never {
+  console.error(`entry rejected: ${reason}`);
+  throw new Error(reason);
 }
 
-// Parse width/height from a PNG's IHDR chunk, and confirm the file is
-// complete (it must end with a valid IEND chunk). Throws on malformed input.
-function pngDimensions(buf) {
-  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) {
-    throw new Error("not a PNG file (bad signature)");
-  }
-  if (buf.toString("ascii", 12, 16) !== "IHDR") {
-    throw new Error("not a PNG file (first chunk is not IHDR)");
-  }
-  // A complete PNG ends with the 12-byte IEND chunk: length 0, "IEND", CRC.
-  const tail = buf.subarray(buf.length - 12);
-  if (tail.readUInt32BE(0) !== 0 || tail.toString("ascii", 4, 8) !== "IEND") {
-    throw new Error("truncated PNG (no IEND chunk at end of file)");
-  }
-  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-}
-
-// Parse width/height from a JPEG's first SOF marker. Throws on malformed input.
-function jpegDimensions(buf) {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
-    throw new Error("not a JPEG file (bad SOI marker)");
-  }
-  let off = 2;
-  while (off + 9 <= buf.length) {
-    if (buf[off] !== 0xff) throw new Error("not a JPEG file (bad marker prefix)");
-    const marker = buf[off + 1];
-    const len = buf.readUInt16BE(off + 2);
-    if (len < 2 || off + 2 + len > buf.length) throw new Error("truncated JPEG segment");
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      return { width: buf.readUInt16BE(off + 7), height: buf.readUInt16BE(off + 5) };
+// Read the size out of a PNG header and insist the file runs through to
+// its closing IEND chunk; anything shorter or scrambled is rejected.
+function pngSize(bytes: Uint8Array): { width: number; height: number } {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[i] !== signature[i]) {
+      abort("bytes do not open with the PNG signature");
     }
-    off += 2 + len;
   }
-  throw new Error("no SOF marker found in JPEG");
+  if (bytes.length < 33) abort("file too short to hold a PNG header");
+  if (view.getUint32(12) !== 0x49484452) abort("first chunk is not IHDR");
+  const tail = bytes.subarray(bytes.length - 12);
+  const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  if (tailView.getUint32(0) !== 0 || tailView.getUint32(4) !== 0x49454e44) {
+    abort("file does not end with a whole IEND chunk");
+  }
+  return { width: view.getUint32(16), height: view.getUint32(20) };
 }
 
-// A complete JPEG ends with the EOI marker (0xFFD9) as its last two bytes.
-function jpegComplete(buf) {
-  return buf.length >= 2 && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9;
+// Read the size out of a JPEG's first frame header; the end-of-image
+// marker is checked separately by the caller.
+function jpegSize(bytes: Uint8Array): { width: number; height: number } {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    abort("bytes do not open with the JPEG start marker");
+  }
+  let cursor = 2;
+  // A frame header needs nine bytes from the cursor (marker, length,
+  // precision, height, width); allow one that ends exactly at the file end.
+  while (cursor + 9 <= bytes.length) {
+    if (bytes[cursor] !== 0xff) abort("broken JPEG marker prefix");
+    const marker = bytes[cursor + 1];
+    const segment = (bytes[cursor + 2] << 8) | bytes[cursor + 3];
+    if (segment < 2 || cursor + 2 + segment > bytes.length) {
+      abort("JPEG segment runs past the end of the file");
+    }
+    const isFrame = marker >= 0xc0 && marker <= 0xcf;
+    const excluded = marker === 0xc4 || marker === 0xc8 || marker === 0xcc;
+    if (isFrame && !excluded) {
+      const height = (bytes[cursor + 5] << 8) | bytes[cursor + 6];
+      const width = (bytes[cursor + 7] << 8) | bytes[cursor + 8];
+      return { width, height };
+    }
+    cursor += 2 + segment;
+  }
+  abort("no JPEG frame header found");
 }
 
 // The entry file is always named entry.png, but its bytes may be a PNG or a
 // JPEG: the first bytes tell them apart, and either form is validated here.
-function validate(buf) {
-  if (buf.length === 0) fail("entry image is empty");
-  if (buf.length > MAX_BYTES) {
-    fail(`entry image is ${buf.length} bytes, over the ${MAX_BYTES} byte limit`);
+function checkImage(bytes: Uint8Array): { width: number; height: number } {
+  if (bytes.length === 0) abort("bundled image is empty");
+  if (bytes.length > BYTE_CAP) {
+    abort(`bundled image is ${bytes.length} bytes, over the ${BYTE_CAP} cap`);
   }
-  const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50;
-  let dims;
-  try {
-    if (isPng) {
-      dims = pngDimensions(buf);
-    } else {
-      dims = jpegDimensions(buf);
-      if (!jpegComplete(buf)) throw new Error("truncated JPEG (no EOI marker at end of file)");
+  const looksPng = bytes[0] === 0x89 && bytes[1] === 0x50;
+  const size = looksPng ? pngSize(bytes) : jpegSize(bytes);
+  if (!looksPng) {
+    const lastTwo = bytes.subarray(bytes.length - 2);
+    if (lastTwo[0] !== 0xff || lastTwo[1] !== 0xd9) {
+      abort("JPEG is missing its end-of-image marker");
     }
-  } catch (e) {
-    fail(`entry image failed validation: ${e.message}`);
   }
-  if (dims.width > MAX_DIM || dims.height > MAX_DIM) {
-    fail(`entry image is ${dims.width}x${dims.height}, over the ${MAX_DIM}x${MAX_DIM} limit`);
+  if (size.width > SIDE_CAP || size.height > SIDE_CAP) {
+    abort(`image is ${size.width}x${size.height}, over the ${SIDE_CAP} cap`);
   }
-  if (dims.width === 0 || dims.height === 0) fail("entry image has a zero dimension");
-  return dims;
+  if (size.width === 0 || size.height === 0) abort("image has a zero side");
+  return size;
 }
 
-function sha256(buf) {
-  return createHash("sha256").update(buf).digest("hex");
-}
+const bundled = readFileSync(IMAGE_PATH);
+const size = checkImage(bundled);
+const digest = hashOf("sha256").update(bundled).digest("hex");
 
-const outDir = resolve(process.env.MAKEFUN_OUTPUT_DIR || "output");
-const outPath = join(outDir, "entry.png");
+const destDir = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? "output");
+const destPath = join(destDir, "entry.png");
+mkdirSync(destDir, { recursive: true });
+writeFileSync(destPath, bundled);
 
-let source;
-try {
-  source = readFileSync(SOURCE);
-} catch {
-  fail(`could not read bundled entry image: ${SOURCE}`);
-}
-const dims = validate(source);
-const expectedHash = sha256(source);
-
-mkdirSync(outDir, { recursive: true });
-copyFileSync(SOURCE, outPath);
-
-// Re-check the bytes after copying: the output must be byte-identical.
-const written = readFileSync(outPath);
-if (!written.equals(source)) {
-  fail("output differs from the bundled entry image after copying");
-}
-if (sha256(written) !== expectedHash) {
-  fail("output hash does not match the bundled entry image");
+// The placed copy must be byte-identical to the bundled image.
+const placed = readFileSync(destPath);
+if (!placed.equals(bundled)) abort("placed copy differs from the bundled image");
+if (hashOf("sha256").update(placed).digest("hex") !== digest) {
+  abort("placed copy hash differs from the bundled image");
 }
 
 console.log(
-  `wrote ${outPath} (${dims.width}x${dims.height}, ${written.length} bytes, sha256 ${expectedHash})`
+  `entry.png -> ${destPath} [${size.width}x${size.height}, ${placed.length} bytes, sha256 ${digest}]`
 );
